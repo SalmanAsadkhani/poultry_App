@@ -91,13 +91,13 @@ class FeedConsumptionAnalytics {
             summaryMap[feedTypeToConsume]!['bags_used'] = (summaryMap[feedTypeToConsume]!['bags_used'] as int) + bagsTaken;
           }
         }
+        if (bagsToConsume > 0) {
+          throw StateError('موجودی کافی برای "$feedTypeToConsume" وجود ندارد.');
+        }
       }
     }
 
     final List<Map<String, dynamic>> feedSummary = summaryMap.values.toList();
-    for (final summaryItem in feedSummary) {
-      summaryItem['total_weight_used'] = (summaryItem['total_weight_used'] as double).round();
-    }
 
     // تجمیع موجودی نهایی برای نمایش
     final Map<String, int> finalInventoryMap = {};
@@ -111,7 +111,7 @@ class FeedConsumptionAnalytics {
 
       return FeedAnalyticsResult(
       summary: feedSummary,
-      grandTotalKg: grandTotalWeightConsumed.roundToDouble(),
+      grandTotalKg: grandTotalWeightConsumed,
       inventoryLeft: finalInventory,
       detailedInventoryState: inventoryState, // <<-- این خط مهم اضافه شود
     );

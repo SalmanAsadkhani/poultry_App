@@ -150,6 +150,7 @@ class _AddDailyReportScreenState extends State<AddDailyReportScreen> {
         _feedEntries[index].bagCountController.dispose();
         _feedEntries.removeAt(index);
       });
+      _updateCalculatedWeight(0);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('حداقل یک ردیف برای دان مصرفی لازم است.'), backgroundColor: Colors.orange),
@@ -158,68 +159,122 @@ class _AddDailyReportScreenState extends State<AddDailyReportScreen> {
   }
 
   void _updateCalculatedWeight(int index) {
-    final entry = _feedEntries[index];
-    final text = entry.bagCountController.text.replaceAll(RegExp(r'[^0-9]'), '');
-    final bagCount = int.tryParse(text) ?? 0;
+    if (index < 0 || index >= _feedEntries.length) return;
+    final inventory = _getInventoryBeforeCurrentReport();
+    final weights = <double>[];
+    for (var entryIndex = 0; entryIndex < _feedEntries.length; entryIndex++) {
+      final entry = _feedEntries[entryIndex];
+      final text = entry.bagCountController.text.replaceAll(RegExp(r'[^0-9]'), '');
+      final bags = int.tryParse(text) ?? 0;
+      weights.add(_takeFeedBags(inventory, entry.feedType, bags));
+    }
+    setState(() {
+      for (var entryIndex = 0; entryIndex < _feedEntries.length; entryIndex++) {
+        _feedEntries[entryIndex].calculatedWeight =
+            double.parse(weights[entryIndex].toStringAsFixed(2));
+      }
+    });
+  }
 
-    // final feedsOfType = feeds.where((f) => f.name.trim() == entry.feedType.trim()).toList();
-    final feedsOfType = _allFeeds?.where((f) => f.name.trim() == entry.feedType.trim()).toList() ?? [];
-    double avgWeightPerBag = 0;
-    int totalBags = 0;
-    double totalWeight = 0;
+  List<Feed> _getInventoryBeforeCurrentReport() {
+    final inventory = _allFeeds!
+        .map(
+          (feed) => Feed(
+            id: feed.id,
+            expenseId: feed.expenseId,
+            name: feed.name,
+            quantity: feed.quantity,
+            bagCount: feed.bagCount,
+            remainingBags: feed.bagCount,
+          ),
+        )
+        .toList();
+    final targetDate = _selectedReportDate!.toIso8601String().substring(0, 10);
+    final previousReports = _analytics.dailyReports.where((report) {
+      if (_isEditing && report.id == widget.report!.id) return false;
+      if (report.reportDate != targetDate) {
+        return report.reportDate.compareTo(targetDate) < 0;
+      }
+      return !_isEditing || report.id! < widget.report!.id!;
+    }).toList()
+      ..sort((a, b) {
+        final dateOrder = a.reportDate.compareTo(b.reportDate);
+        if (dateOrder != 0) return dateOrder;
+        return a.id!.compareTo(b.id!);
+      });
 
-    for (var feed in feedsOfType) {
-      final remaining = feed.remainingBags ?? 0;
-      final weight = feed.quantity ?? 0;
-      final bags = feed.bagCount ?? 0;
-      if (remaining > 0 && bags > 0) {
-        totalWeight += (weight / bags) * remaining;
-        totalBags = (totalBags + remaining).toInt();
+    for (final report in previousReports) {
+      for (final consumption in report.feedConsumed) {
+        _takeFeedBags(inventory, consumption.feedType, consumption.bagCount);
       }
     }
+    return inventory;
+  }
 
-    if (totalBags > 0) avgWeightPerBag = totalWeight / totalBags;
-    setState(() => entry.calculatedWeight = double.parse((bagCount * avgWeightPerBag).toStringAsFixed(2)));
+  double _takeFeedBags(List<Feed> inventory, String feedType, int requestedBags) {
+    var bagsToTake = requestedBags;
+    var weight = 0.0;
+    for (final batch in inventory) {
+      if (bagsToTake <= 0) break;
+      if (batch.name.trim() != feedType.trim()) continue;
+      final available = batch.remainingBags ?? 0;
+      if (available <= 0) continue;
+
+      final bagsTaken = bagsToTake < available ? bagsToTake : available;
+      final batchBagCount = batch.bagCount ?? 0;
+      if (batchBagCount <= 0) continue;
+      weight += bagsTaken * (batch.quantity ?? 0) / batchBagCount;
+      batch.remainingBags = available - bagsTaken;
+      bagsToTake -= bagsTaken;
+    }
+    return weight;
   }
 
   Future<bool> _checkInventory() async {
-    final consumptions = _feedEntries
-        .map((entry) {
-          final bagCount = int.tryParse(entry.bagCountController.text.replaceAll(',', '')) ?? 0;
-          return FeedConsumption(
-            reportId: 0,
-            feedType: entry.feedType,
-            bagCount: bagCount,
-            quantity: entry.calculatedWeight,
-          );
-        })
-        .where((feed) => feed.bagCount > 0)
-        .toList();
+    final requestedByType = <String, int>{};
+    for (final entry in _feedEntries) {
+      final bags = int.tryParse(
+            entry.bagCountController.text.replaceAll(',', ''),
+          ) ??
+          0;
+      final feedType = entry.feedType.trim();
+      requestedByType.update(
+        feedType,
+        (value) => value + bags,
+        ifAbsent: () => bags,
+      );
+    }
 
-    for (final consumption in consumptions) {
-      int availableForCheck;
-      if (_isEditing) {
-        final currentInventory = _allFeeds!
-            .where((f) => f.name.trim() == consumption.feedType.trim())
-            .fold<int>(0, (sum, f) => sum + (f.remainingBags ?? 0));
-        int oldBags = 0;
-        try {
-          final oldConsumption = widget.report!.feedConsumed.firstWhere(
-            (c) => c.feedType.trim() == consumption.feedType.trim(),
-          );
-          oldBags = oldConsumption.bagCount;
-        } catch (e) {}
-        availableForCheck = currentInventory + oldBags;
-      } else {
-        availableForCheck = _allFeeds!
-            .where((f) => f.name.trim() == consumption.feedType.trim())
-            .fold<int>(0, (sum, f) => sum + (f.remainingBags ?? 0));
+    final availableByType = <String, int>{};
+    for (final feed in _allFeeds!) {
+      final feedType = feed.name.trim();
+      final remaining = feed.remainingBags ?? 0;
+      availableByType.update(
+        feedType,
+        (value) => value + remaining,
+        ifAbsent: () => remaining,
+      );
+    }
+    if (_isEditing) {
+      for (final oldConsumption in widget.report!.feedConsumed) {
+        final feedType = oldConsumption.feedType.trim();
+        availableByType.update(
+          feedType,
+          (value) => value + oldConsumption.bagCount,
+          ifAbsent: () => oldConsumption.bagCount,
+        );
       }
+    }
 
-      if (availableForCheck < consumption.bagCount) {
+    for (final request in requestedByType.entries) {
+      final available = availableByType[request.key] ?? 0;
+      if (available < request.value) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('موجودی کافی برای "${consumption.feedType}" وجود ندارد. موجودی: $availableForCheck کیسه'),
+            content: Text(
+              'موجودی کافی برای "${request.key}" وجود ندارد. '
+              'درخواست: ${request.value} کیسه، موجودی: $available کیسه',
+            ),
             backgroundColor: Colors.red,
           ),
         );
@@ -227,6 +282,43 @@ class _AddDailyReportScreenState extends State<AddDailyReportScreen> {
       }
     }
     return true;
+  }
+
+  List<int> _getRemainingBagsAfterEntries() {
+    final remainingByType = <String, int>{};
+    for (final feed in _allFeeds!) {
+      final feedType = feed.name.trim();
+      final remaining = feed.remainingBags ?? 0;
+      remainingByType.update(
+        feedType,
+        (value) => value + remaining,
+        ifAbsent: () => remaining,
+      );
+    }
+
+    if (_isEditing) {
+      for (final consumption in widget.report!.feedConsumed) {
+        final feedType = consumption.feedType.trim();
+        remainingByType.update(
+          feedType,
+          (value) => value + consumption.bagCount,
+          ifAbsent: () => consumption.bagCount,
+        );
+      }
+    }
+
+    final remainingAfterEntries = <int>[];
+    for (final entry in _feedEntries) {
+      final feedType = entry.feedType.trim();
+      final bags = int.tryParse(
+            entry.bagCountController.text.replaceAll(',', ''),
+          ) ??
+          0;
+      final remaining = (remainingByType[feedType] ?? 0) - bags;
+      remainingByType[feedType] = remaining;
+      remainingAfterEntries.add(remaining);
+    }
+    return remainingAfterEntries;
   }
 
   Future<void> _saveForm() async {
@@ -330,6 +422,7 @@ if (newMortality > adjustedFlock) {
 
     final jalaliDate = Jalali.fromDateTime(_selectedReportDate!);
     final formattedDate = '${jalaliDate.year}/${jalaliDate.month.toString().padLeft(2, '0')}/${jalaliDate.day.toString().padLeft(2, '0')}';
+    final remainingBagsAfterEntries = _getRemainingBagsAfterEntries();
 
     return Scaffold(
       appBar: AppBar(
@@ -415,9 +508,7 @@ if (newMortality > adjustedFlock) {
                     const SizedBox(height: 12),
                     ...List.generate(_feedEntries.length, (index) {
                       final entry = _feedEntries[index];
-                      final availableBags = _allFeeds!
-                          .where((f) => f.name.trim() == entry.feedType.trim())
-                          .fold<int>(0, (sum, f) => sum + (f.remainingBags ?? 0));
+                      final remainingBags = remainingBagsAfterEntries[index];
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 8.0),
                         child: Column(
@@ -477,8 +568,13 @@ if (newMortality > adjustedFlock) {
                                   style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black87),
                                 ),
                                 Text(
-                                  'موجودی: $availableBags کیسه',
-                                  style: const TextStyle(fontSize: 12, color: Colors.deepOrange),
+                                  'باقی‌مانده پس از مصرف: $remainingBags کیسه',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: remainingBags < 0
+                                        ? Colors.red
+                                        : Colors.deepOrange,
+                                  ),
                                 ),
                               ],
                             ),

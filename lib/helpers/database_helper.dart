@@ -12,7 +12,7 @@ import '../models/feed.dart';
 
 class DatabaseHelper {
   static const _databaseName = "PoultryApp.db";
-  static const _databaseVersion = 2;
+  static const _databaseVersion = 3;
   static const tableCycles = 'breeding_cycles';
 
   DatabaseHelper._privateConstructor();
@@ -38,15 +38,28 @@ class DatabaseHelper {
 
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
-  if (oldVersion < 2) {
-    await db.execute(
+    if (oldVersion < 2) {
+      await db.execute(
         'ALTER TABLE breeding_cycles ADD COLUMN parent_cycle_id INTEGER');
-    await db.execute(
+      await db.execute(
         'ALTER TABLE breeding_cycles ADD COLUMN hall_number INTEGER DEFAULT 0');
-    await db.execute(
+      await db.execute(
         'ALTER TABLE breeding_cycles ADD COLUMN hall_count INTEGER DEFAULT 1');
+    }
+
+    if (oldVersion < 3) {
+      final cycles = await db.query('breeding_cycles', columns: ['id']);
+      for (final cycle in cycles) {
+        final cycleId = cycle['id'] as int;
+        try {
+          await _validateFeedConsumptionStock(db, cycleId);
+          await _recalculateFeedsForCycle(db, cycleId);
+        } on StateError catch (error) {
+          print('بازسازی دان دوره $cycleId انجام نشد: $error');
+        }
+      }
+    }
   }
-}
 
   Future _onCreate(Database db, int version) async {
     await db.execute('''
@@ -241,8 +254,9 @@ Future<int> deleteCycle(int id) async {
         feedMap['report_id'] = reportId;
         await txn.insert('feed_consumptions', feedMap);
       }
+      await _validateFeedConsumptionStock(txn, report.cycleId);
+      await _recalculateFeedsForCycle(txn, report.cycleId);
     });
-    await _recalculateAndUpdateAllFeeds();
   }
 
   Future<void> updateDailyReport(
@@ -267,21 +281,33 @@ Future<int> deleteCycle(int id) async {
         feedMap['report_id'] = report.id;
         await txn.insert('feed_consumptions', feedMap);
       }
+      await _validateFeedConsumptionStock(txn, report.cycleId);
+      await _recalculateFeedsForCycle(txn, report.cycleId);
     });
-    await _recalculateAndUpdateAllFeeds();
   }
 
   Future<void> deleteDailyReport(int reportId) async {
     final db = await instance.database;
     await db.transaction((txn) async {
+      final reports = await txn.query(
+        'daily_reports',
+        columns: ['cycle_id'],
+        where: 'id = ?',
+        whereArgs: [reportId],
+        limit: 1,
+      );
       await txn.delete(
         'feed_consumptions',
         where: 'report_id = ?',
         whereArgs: [reportId],
       );
       await txn.delete('daily_reports', where: 'id = ?', whereArgs: [reportId]);
+      if (reports.isNotEmpty) {
+        final cycleId = reports.first['cycle_id'] as int;
+        await _validateFeedConsumptionStock(txn, cycleId);
+        await _recalculateFeedsForCycle(txn, cycleId);
+      }
     });
-    await _recalculateAndUpdateAllFeeds();
   }
 
   Future<List<DailyReport>> getAllReportsForCycle(int cycleId) async {
@@ -324,67 +350,122 @@ Future<int> deleteCycle(int id) async {
   // ================== هزینه‌ها و درآمد ==================
   Future<int> insertExpense(Expense expense) async {
     final db = await instance.database;
-    final expenseId = await db.insert(
-      'expenses',
-      expense.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-
-    if (expense.category == 'دان') {
-      final feed = Feed(
-        expenseId: expenseId,
-        name: expense.title,
-        quantity: expense.weight,
-        bagCount: expense.bagCount,
+    return db.transaction((txn) async {
+      final expenseId = await txn.insert(
+        'expenses',
+        expense.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
       );
-      await insertFeed(feed);
-      await _recalculateAndUpdateAllFeeds();
-    }
-    return expenseId;
+
+      if (expense.category == 'دان') {
+        final feed = Feed(
+          expenseId: expenseId,
+          name: expense.title,
+          quantity: expense.weight,
+          bagCount: expense.bagCount,
+        );
+        final feedMap = Map<String, dynamic>.from(feed.toMap())
+          ..['remaining_bags'] = feed.bagCount ?? 0
+          ..['created_at'] = DateTime.now().toIso8601String();
+        await txn.insert('feeds', feedMap);
+        await _validateFeedConsumptionStock(txn, expense.cycleId);
+        await _recalculateFeedsForCycle(txn, expense.cycleId);
+      }
+      return expenseId;
+    });
   }
 
   Future<int> updateExpense(Expense expense) async {
     final db = await instance.database;
+    return db.transaction((txn) async {
+      final oldRows = await txn.query(
+        'expenses',
+        columns: ['category', 'cycle_id'],
+        where: 'id = ?',
+        whereArgs: [expense.id],
+        limit: 1,
+      );
+      if (oldRows.isEmpty) return 0;
+      final oldCategory = oldRows.first['category'] as String;
+      final oldCycleId = oldRows.first['cycle_id'] as int;
 
-    if (expense.category == 'دان') {
-      await db.update(
-        'feeds',
-        {
-          'name': expense.title,
-          'quantity': expense.weight,
-          'bag_count': expense.bagCount,
-        },
-        where: 'expense_id = ?',
+      final updated = await txn.update(
+        'expenses',
+        expense.toMap(),
+        where: 'id = ?',
         whereArgs: [expense.id],
       );
-      await _recalculateAndUpdateAllFeeds();
-    }
 
-    return await db.update(
-      'expenses',
-      expense.toMap(),
-      where: 'id = ?',
-      whereArgs: [expense.id],
-    );
+      if (oldCategory == 'دان' || expense.category == 'دان') {
+        if (expense.category == 'دان') {
+          final feedValues = {
+            'name': expense.title,
+            'quantity': expense.weight,
+            'bag_count': expense.bagCount,
+          };
+          final feedCount = await txn.update(
+            'feeds',
+            feedValues,
+            where: 'expense_id = ?',
+            whereArgs: [expense.id],
+          );
+          if (feedCount == 0) {
+            final feed = Feed(
+              expenseId: expense.id,
+              name: expense.title,
+              quantity: expense.weight,
+              bagCount: expense.bagCount,
+            );
+            final feedMap = Map<String, dynamic>.from(feed.toMap())
+              ..['remaining_bags'] = feed.bagCount ?? 0
+              ..['created_at'] = DateTime.now().toIso8601String();
+            await txn.insert('feeds', feedMap);
+          }
+        } else {
+          await txn.delete(
+            'feeds',
+            where: 'expense_id = ?',
+            whereArgs: [expense.id],
+          );
+        }
+
+        await _validateFeedConsumptionStock(txn, oldCycleId);
+        await _recalculateFeedsForCycle(txn, oldCycleId);
+        if (expense.cycleId != oldCycleId) {
+          await _validateFeedConsumptionStock(txn, expense.cycleId);
+          await _recalculateFeedsForCycle(txn, expense.cycleId);
+        }
+      }
+      return updated;
+    });
   }
 
   Future<int> deleteExpense(int id) async {
     final db = await instance.database;
-    final maps = await db.query(
-      'expenses',
-      where: 'id = ?',
-      whereArgs: [id],
-      limit: 1,
-    );
+    return db.transaction((txn) async {
+      final maps = await txn.query(
+        'expenses',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (maps.isEmpty) return 0;
 
-    if (maps.isNotEmpty) {
       final expense = Expense.fromMap(maps.first);
       if (expense.category == 'دان') {
-        await db.delete('feeds', where: 'expense_id = ?', whereArgs: [id]);
-        await _recalculateAndUpdateAllFeeds();
+        await txn.delete('feeds', where: 'expense_id = ?', whereArgs: [id]);
       }
-    }
-    return await db.delete('expenses', where: 'id = ?', whereArgs: [id]);
+      final deleted = await txn.delete(
+        'expenses',
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (expense.category == 'دان') {
+        await _validateFeedConsumptionStock(txn, expense.cycleId);
+        await _recalculateFeedsForCycle(txn, expense.cycleId);
+      }
+      return deleted;
+    });
   }
 
   Future<List<Expense>> getExpensesForCycle(
@@ -758,15 +839,32 @@ Future<void> _importIncomes(
   // ================== انبار دان ==================
   Future<int> insertFeed(Feed feed) async {
     final db = await instance.database;
-    final feedMap = Map<String, dynamic>.from(feed.toMap());
-    feedMap['remaining_bags'] = feed.bagCount ?? 0;
-    feedMap['created_at'] = DateTime.now().toIso8601String();
-    return await db.insert('feeds', feedMap);
+    return db.transaction((txn) async {
+      final feedMap = Map<String, dynamic>.from(feed.toMap());
+      feedMap['remaining_bags'] = feed.bagCount ?? 0;
+      feedMap['created_at'] = DateTime.now().toIso8601String();
+      final feedId = await txn.insert('feeds', feedMap);
+      if (feed.expenseId != null) {
+        final expenses = await txn.query(
+          'expenses',
+          columns: ['cycle_id'],
+          where: 'id = ?',
+          whereArgs: [feed.expenseId],
+          limit: 1,
+        );
+        if (expenses.isNotEmpty) {
+          final cycleId = expenses.first['cycle_id'] as int;
+          await _validateFeedConsumptionStock(txn, cycleId);
+          await _recalculateFeedsForCycle(txn, cycleId);
+        }
+      }
+      return feedId;
+    });
   }
 
   Future<List<Feed>> getFeeds() async {
     final db = await instance.database;
-    final maps = await db.query('feeds', orderBy: 'created_at ASC');
+    final maps = await db.query('feeds', orderBy: 'created_at ASC, id ASC');
     return List.generate(maps.length, (i) => Feed.fromMap(maps[i]));
   }
 
@@ -778,7 +876,7 @@ Future<void> _importIncomes(
       FROM feeds f
       INNER JOIN expenses e ON f.expense_id = e.id
       WHERE e.cycle_id = ?
-      ORDER BY f.created_at ASC
+      ORDER BY f.created_at ASC, f.id ASC
     ''', [cycleId]);
     return List.generate(maps.length, (i) => Feed.fromMap(maps[i]));
   }
@@ -788,7 +886,12 @@ Future<void> _importIncomes(
     final feeds = await getFeedsByCycleId(cycleId);
     final Map<String, int> summary = {};
     for (var feed in feeds) {
-      summary[feed.name.trim()] = feed.remainingBags ?? 0;
+      final name = feed.name.trim();
+      summary.update(
+        name,
+        (value) => value + (feed.remainingBags ?? 0),
+        ifAbsent: () => feed.remainingBags ?? 0,
+      );
     }
     return summary;
   }
@@ -810,70 +913,134 @@ Future<void> _importIncomes(
 
   // ================== باز محاسبه FIFO ==================
   Future<void> _recalculateAndUpdateAllFeeds() async {
-  final db = await database;
+    final db = await database;
+    await db.transaction((txn) async {
+      final cycles = await txn.query('breeding_cycles', columns: ['id']);
+      for (final cycle in cycles) {
+        final cycleId = cycle['id'] as int;
+        await _validateFeedConsumptionStock(txn, cycleId);
+        await _recalculateFeedsForCycle(txn, cycleId);
+      }
+    });
+  }
 
-  // تمام دوره‌ها
-  final cycles = await db.query('breeding_cycles');
-
-  for (var cycle in cycles) {
-    final int cycleId = cycle['id'] as int;
-
-    // گرفتن خرید دان‌های مربوط به همین دوره
-    final feedPurchases = await db.rawQuery('''
-      SELECT f.*, e.cycle_id 
+  Future<void> _validateFeedConsumptionStock(
+    DatabaseExecutor executor,
+    int cycleId,
+  ) async {
+    final purchases = await executor.rawQuery('''
+      SELECT f.name, f.bag_count
       FROM feeds f
       INNER JOIN expenses e ON f.expense_id = e.id
-      WHERE e.cycle_id = ?
-      ORDER BY f.created_at ASC
+      WHERE e.cycle_id = ? AND e.category = 'دان'
     ''', [cycleId]);
-
-    if (feedPurchases.isEmpty) continue;
-
-    final feedsCopy = feedPurchases
-        .map((f) => Map<String, dynamic>.from(f))
-        .toList();
-
-    // همه دان‌ها رو با مقدار اولیه تنظیم کن
-    for (var feed in feedsCopy) {
-      feed['remaining_bags'] = feed['bag_count'];
+    final availableByType = <String, int>{};
+    for (final purchase in purchases) {
+      final name = (purchase['name'] as String).trim();
+      final bags = (purchase['bag_count'] as num).toInt();
+      availableByType.update(
+        name,
+        (value) => value + bags,
+        ifAbsent: () => bags,
+      );
     }
 
-    // گزارش‌های روزانه فقط همین دوره
-    final dailyReports = await db.query(
+    final consumptions = await executor.rawQuery('''
+      SELECT fc.feed_type, fc.bag_count
+      FROM feed_consumptions fc
+      INNER JOIN daily_reports dr ON dr.id = fc.report_id
+      WHERE dr.cycle_id = ?
+    ''', [cycleId]);
+    final consumedByType = <String, int>{};
+    for (final consumption in consumptions) {
+      final name = (consumption['feed_type'] as String).trim();
+      final bags = (consumption['bag_count'] as num).toInt();
+      consumedByType.update(
+        name,
+        (value) => value + bags,
+        ifAbsent: () => bags,
+      );
+    }
+
+    for (final entry in consumedByType.entries) {
+      final available = availableByType[entry.key] ?? 0;
+      if (entry.value > available) {
+        throw StateError(
+          'مصرف ${entry.key} برابر ${entry.value} کیسه است، '
+          'اما فقط $available کیسه خریداری شده است.',
+        );
+      }
+    }
+  }
+
+  Future<void> _recalculateFeedsForCycle(
+    DatabaseExecutor executor,
+    int cycleId,
+  ) async {
+    final feedPurchases = await executor.rawQuery('''
+      SELECT f.*
+      FROM feeds f
+      INNER JOIN expenses e ON f.expense_id = e.id
+      WHERE e.cycle_id = ? AND e.category = 'دان'
+      ORDER BY f.created_at ASC, f.id ASC
+    ''', [cycleId]);
+    final inventory = feedPurchases
+        .map((feed) => Map<String, dynamic>.from(feed))
+        .toList();
+    for (final feed in inventory) {
+      feed['remaining_bags'] = (feed['bag_count'] as num).toInt();
+    }
+
+    final reports = await executor.query(
       'daily_reports',
+      columns: ['id'],
       where: 'cycle_id = ?',
       whereArgs: [cycleId],
-      orderBy: 'report_date ASC',
+      orderBy: 'report_date ASC, id ASC',
     );
-
-    for (var report in dailyReports) {
-      final feedConsumptions = await db.query(
+    for (final report in reports) {
+      final reportId = report['id'] as int;
+      final consumptions = await executor.query(
         'feed_consumptions',
         where: 'report_id = ?',
-        whereArgs: [report['id']],
+        whereArgs: [reportId],
+        orderBy: 'id ASC',
       );
+      for (final consumption in consumptions) {
+        var bagsNeeded = (consumption['bag_count'] as num).toInt();
+        final feedType = (consumption['feed_type'] as String).trim();
+        var weightConsumed = 0.0;
 
-      for (var consumption in feedConsumptions) {
-        int neededBags = consumption['bag_count'] as int;
+        for (final batch in inventory) {
+          if (bagsNeeded == 0) break;
+          if ((batch['name'] as String).trim() != feedType) continue;
 
-        for (var feed in feedsCopy) {
-          if (feed['name'] == consumption['feed_type'] && neededBags > 0) {
-            final available = feed['remaining_bags'] as int;
-            if (available >= neededBags) {
-              feed['remaining_bags'] = available - neededBags;
-              neededBags = 0;
-            } else {
-              feed['remaining_bags'] = 0;
-              neededBags -= available;
-            }
-          }
+          final available = batch['remaining_bags'] as int;
+          if (available <= 0) continue;
+          final bagsTaken = bagsNeeded < available ? bagsNeeded : available;
+          final bagCount = (batch['bag_count'] as num).toInt();
+          final batchWeight = (batch['quantity'] as num).toDouble();
+          weightConsumed += bagsTaken * batchWeight / bagCount;
+          batch['remaining_bags'] = available - bagsTaken;
+          bagsNeeded -= bagsTaken;
         }
+
+        if (bagsNeeded > 0) {
+          throw StateError(
+            'برای گزارش $reportId موجودی کافی از نوع "$feedType" وجود ندارد.',
+          );
+        }
+        await executor.update(
+          'feed_consumptions',
+          {'quantity': weightConsumed},
+          where: 'id = ?',
+          whereArgs: [consumption['id']],
+        );
       }
     }
 
-    // به‌روزرسانی موجودی دان‌های همین دوره در دیتابیس
-    for (var feed in feedsCopy) {
-      await db.update(
+    for (final feed in inventory) {
+      await executor.update(
         'feeds',
         {'remaining_bags': feed['remaining_bags']},
         where: 'id = ?',
@@ -881,7 +1048,6 @@ Future<void> _importIncomes(
       );
     }
   }
-}
 
 
   // ================== همه گزارش‌ها ==================
@@ -1001,7 +1167,12 @@ Future<Map<String, int>> getRemainingFeedBags() async {
   final feeds = await getFeeds(); // تمام دان‌های موجود در انبار
   final Map<String, int> summary = {};
   for (var feed in feeds) {
-    summary[feed.name.trim()] = feed.remainingBags ?? 0;
+    final name = feed.name.trim();
+    summary.update(
+      name,
+      (value) => value + (feed.remainingBags ?? 0),
+      ifAbsent: () => feed.remainingBags ?? 0,
+    );
   }
   return summary;
 }
@@ -1012,7 +1183,12 @@ Future<Map<String, double>> getRemainingFeedWeight() async {
   for (var feed in feeds) {
     final remaining = feed.remainingBags ?? 0;
     final quantityPerBag = (feed.quantity ?? 0) / (feed.bagCount ?? 1);
-    summary[feed.name.trim()] = remaining * quantityPerBag;
+    final name = feed.name.trim();
+    summary.update(
+      name,
+      (value) => value + remaining * quantityPerBag,
+      ifAbsent: () => remaining * quantityPerBag,
+    );
   }
   return summary;
 }
@@ -1038,9 +1214,10 @@ Future<List<DailyReport>> getReportsForCycle(int cycleId) async {
 Future<double> getTotalFeedIn(int cycleId) async {
   final db = await database;
   final result = await db.rawQuery('''
-    SELECT SUM(weight) as total
-    FROM expenses
-    WHERE cycle_id = ? AND category = 'دان'
+    SELECT SUM(f.quantity) as total
+    FROM feeds f
+    INNER JOIN expenses e ON e.id = f.expense_id
+    WHERE e.cycle_id = ? AND e.category = 'دان'
   ''', [cycleId]);
 
   return (result.first['total'] as num?)?.toDouble() ?? 0.0;

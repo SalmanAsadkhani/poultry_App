@@ -3,7 +3,12 @@ name: Build Flutter APK
 on:
   workflow_dispatch:
   push:
-    branches: [ master, main ]
+    branches:
+      - master
+      - main
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -16,23 +21,39 @@ jobs:
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: 'stable'
+          channel: stable
           cache: true
 
+      - name: Find Flutter project
+        id: flutter_project
+        shell: bash
+        run: |
+          PROJECT_DIR=$(dirname "$(find . -name pubspec.yaml -not -path './.git/*' -print -quit)")
+          if [ -z "$PROJECT_DIR" ] || [ "$PROJECT_DIR" = "." ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Get dependencies
+        working-directory: ${{ steps.flutter_project.outputs.dir }}
         run: flutter pub get
 
-      - name: Build APK
+      - name: Build release APK
+        working-directory: ${{ steps.flutter_project.outputs.dir }}
         run: flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: app-release-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: ${{ steps.flutter_project.outputs.dir }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 30
